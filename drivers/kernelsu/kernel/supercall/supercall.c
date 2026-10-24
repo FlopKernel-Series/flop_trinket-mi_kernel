@@ -179,6 +179,11 @@ static int ksu_handle_susfs_cmd(unsigned int cmd, void __user **arg)
 		susfs_add_sus_map(arg);
 		break;
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+	case CMD_SUSFS_SET_PRIORITY_UID_FILTER:
+		susfs_set_priority_uid_filter(arg);
+		break;
+#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 	case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING:
 		susfs_set_avc_log_spoofing(arg);
 		break;
