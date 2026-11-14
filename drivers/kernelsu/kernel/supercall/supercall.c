@@ -134,6 +134,9 @@ static int ksu_handle_susfs_cmd(unsigned int cmd, void __user **arg)
 	case CMD_SUSFS_ADD_SUS_PATH_LOOP:
 		susfs_add_sus_path_loop(arg);
 		break;
+	case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:
+		susfs_set_sus_path_uid_filter(arg);
+		break;
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 	case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS:
