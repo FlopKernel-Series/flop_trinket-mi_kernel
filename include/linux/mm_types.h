@@ -371,6 +371,11 @@ struct mm_struct {
 #endif
 	unsigned long task_size;		/* size of task vm space */
 	unsigned long highest_vm_end;		/* highest vma end address */
+	/*
+	 * Keeps ->pgd at offset 72, which prebuilt out-of-tree modules
+	 * hardcode when walking page tables.
+	 */
+	unsigned long pgd_pad;
 	pgd_t * pgd;
 
 	/**
