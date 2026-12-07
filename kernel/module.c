@@ -3063,6 +3063,15 @@ static struct module *setup_load_info(struct load_info *info, int flags)
 			info->name ?: "(missing .modinfo name field)");
 		return ERR_PTR(-ENOEXEC);
 	}
+	/*
+	 * Foreign modules have a differently sized struct module, so their
+	 * relocations clobber fields this kernel owns.
+	 */
+	if (info->sechdrs[info->index.mod].sh_size != sizeof(struct module))
+		pr_warn("%s: .gnu.linkonce.this_module has %u bytes, kernel expects %zu (built for a different kernel?)\n",
+			info->name ?: "(unnamed)",
+			(unsigned int)info->sechdrs[info->index.mod].sh_size,
+			sizeof(struct module));
 	/* This is temporary: point mod into copy of data. */
 	mod = (void *)info->sechdrs[info->index.mod].sh_addr;
 
@@ -3477,6 +3486,32 @@ static int post_relocation(struct module *mod, const struct load_info *info)
 	return module_finalize(info->hdr, info->sechdrs, mod);
 }
 
+/*
+ * A module built against a different struct module layout has its relocations
+ * applied at that layout's offsets, so a pointer can land in a field the
+ * kernel owns - typically target_list, which mod_sysfs_setup() walks while
+ * holding module_mutex. A module that is still loading cannot be depended on
+ * yet, so the list is empty by definition; anything else means the layout
+ * does not match and the module's code cannot be trusted.
+ */
+static int module_check_layout(struct module *mod)
+{
+	if (mod->target_list.next == &mod->target_list &&
+	    mod->target_list.prev == &mod->target_list)
+		return 0;
+
+	pr_err("%s: built against an incompatible struct module layout, refusing to load\n",
+		mod->name);
+
+	/*
+	 * The unload path walks this list, so drop the corrupt one instead of
+	 * letting module_unload_free() follow it into freed memory.
+	 */
+	INIT_LIST_HEAD(&mod->target_list);
+
+	return -ENOEXEC;
+}
+
 /* Is this module of this name done loading?  No locks held. */
 static bool finished_loading(const char *name)
 {
@@ -3837,6 +3872,12 @@ static int load_module(struct load_info *info, const char __user *uargs,
 	err = post_relocation(mod, info);
 	if (err < 0)
 		goto free_modinfo;
+
+	err = module_check_layout(mod);
+	if (err) {
+		free_modinfo(mod);
+		goto free_unload;
+	}
 
 	flush_module_icache(mod);
 
