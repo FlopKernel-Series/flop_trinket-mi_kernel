@@ -2,6 +2,7 @@
 #define __KSU_H_KERNEL_COMPAT
 
 #include <linux/namei.h>
+#include <linux/string.h>
 #include <linux/cred.h>
 #include <linux/fs.h>
 #include <linux/err.h>
@@ -12,9 +13,38 @@
 #include <linux/ptrace.h>
 #include <linux/syscalls.h>
 #ifdef CONFIG_COMPAT
-#include <asm/compat.h>
+#include <linux/compat.h>
 #endif
 #include "arch.h"
+
+/*
+ * Recent mainline kernels no longer have strncpy(), so callers use strscpy()
+ * and strscpy_pad(). Provide them where the kernel lacks them, with the same
+ * return value: the length of the copied string, or -E2BIG if it was cut.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 3, 0) && !defined(KSU_COMPAT_HAS_STRSCPY)
+static inline ssize_t ksu_strscpy(char *dst, const char *src, size_t count)
+{
+    size_t len;
+
+    if (count == 0)
+        return -E2BIG;
+    len = strnlen(src, count);
+    memset(dst, 0, count);
+    strncpy(dst, src, count - 1);
+    return len < count ? (ssize_t)len : -E2BIG;
+}
+#define strscpy ksu_strscpy
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 2, 0) && !defined(KSU_COMPAT_HAS_STRSCPY_PAD)
+static inline ssize_t ksu_strscpy_pad(char *dst, const char *src, size_t count)
+{
+    memset(dst, 0, count);
+    return strscpy(dst, src, count);
+}
+#define strscpy_pad ksu_strscpy_pad
+#endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
 #if defined(__aarch64__)
@@ -41,6 +71,7 @@ static_assert(1 == 0, "Unsupported architecture!");
         extern long KSU_SYS_PREFIX(name)(const struct pt_regs *);                                                      \
         struct pt_regs __ksu_regs = { 0 };                                                                             \
         PT_REGS_NATIVE_PARM1(&__ksu_regs) = (unsigned long)(a);                                                        \
+        PT_REGS_NATIVE_SYSCALL_PARM1(&__ksu_regs) = (unsigned long)(a);                                                \
         PT_REGS_NATIVE_PARM2(&__ksu_regs) = (unsigned long)(b);                                                        \
         PT_REGS_NATIVE_PARM3(&__ksu_regs) = (unsigned long)(c);                                                        \
         PT_REGS_NATIVE_SYSCALL_PARM4(&__ksu_regs) = (unsigned long)(d);                                                \
@@ -357,8 +388,12 @@ static inline u64 ksu_ktime_get_ns(void)
 #define untagged_addr(addr) (addr)
 #endif
 
-#ifndef in_compat_syscall
-#define in_compat_syscall() is_compat_task()
+#ifdef CONFIG_COMPAT
+#if defined(__x86_64__)
+#define ksu_is_compat_task() in_compat_syscall()
+#else
+#define ksu_is_compat_task() is_compat_task()
+#endif
 #endif
 
 extern void ksu_run_in_init_if_possible(void (*callback)(void *), void *data);
@@ -581,7 +616,7 @@ static struct user_arg_ptr ksu_take_user_argv(const char __user *const __user *a
     struct user_arg_ptr argv;
 
 #ifdef CONFIG_COMPAT
-    if (in_compat_syscall()) {
+    if (ksu_is_compat_task()) {
         argv.is_compat = true;
         argv.ptr.compat = (const compat_uptr_t __user *)argv_user;
         return argv;
@@ -592,4 +627,12 @@ static struct user_arg_ptr ksu_take_user_argv(const char __user *const __user *a
     argv.ptr.native = argv_user;
     return argv;
 }
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0) && !defined(KSU_COMPAT_HAS_AUDIT_CONTEXT)
+static inline struct audit_context *audit_context(void)
+{
+    return current->audit_context;
+}
+#endif
+
 #endif
