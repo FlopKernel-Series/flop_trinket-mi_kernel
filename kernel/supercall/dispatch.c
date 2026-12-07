@@ -9,6 +9,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #ifdef CONFIG_KSU_SUSFS
+#include <linux/susfs.h>
 #include <linux/susfs_def.h>
 #endif
 
@@ -1117,6 +1118,10 @@ int ksu_handle_susfs_cmd(unsigned int cmd, void __user **arg)
         susfs_add_sus_path_loop(arg);
         return 0;
     }
+    case CMD_SUSFS_SET_SUS_PATH_UID_FILTER: {
+        susfs_set_sus_path_uid_filter(arg);
+        return 0;
+    }
 #endif //#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
     case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS: {
@@ -1168,6 +1173,12 @@ int ksu_handle_susfs_cmd(unsigned int cmd, void __user **arg)
         return 0;
     }
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+    case CMD_SUSFS_SET_PRIORITY_UID_FILTER: {
+        susfs_set_priority_uid_filter(arg);
+        return 0;
+    }
+#endif // CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
     case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING: {
         susfs_set_avc_log_spoofing(arg);
         return 0;
@@ -1266,8 +1277,8 @@ int ksu_try_handle_toolkit_cmd(int magic2, unsigned int cmd, void __user **arg)
         if (original_release_buf[0] == '\0') {
             struct new_utsname *u_curr = utsname();
             // we save current version as the original before modifying
-            strncpy(original_release_buf, u_curr->release, sizeof(original_release_buf));
-            strncpy(original_version_buf, u_curr->version, sizeof(original_version_buf));
+            strscpy(original_release_buf, u_curr->release, sizeof(original_release_buf));
+            strscpy(original_version_buf, u_curr->version, sizeof(original_version_buf));
             pr_info("handle_toolkit_cmd: original uname saved: %s %s\n", original_release_buf, original_version_buf);
         }
 
@@ -1284,8 +1295,8 @@ int ksu_try_handle_toolkit_cmd(int magic2, unsigned int cmd, void __user **arg)
         struct new_utsname *u = utsname();
 
         down_write(&uts_sem);
-        strncpy(u->release, release_buf, sizeof(u->release));
-        strncpy(u->version, version_buf, sizeof(u->version));
+        strscpy_pad(u->release, release_buf, sizeof(u->release));
+        strscpy_pad(u->version, version_buf, sizeof(u->version));
         up_write(&uts_sem);
 
         // we write our confirmation on **
