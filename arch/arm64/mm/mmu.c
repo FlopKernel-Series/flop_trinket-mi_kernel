@@ -447,6 +447,27 @@ static void update_mapping_prot(phys_addr_t phys, unsigned long virt,
 	flush_tlb_kernel_range(virt, virt + size);
 }
 
+#ifdef CONFIG_ARM64_LKM_IMAGE_PAGEATTR
+/*
+ * The kernel image is mapped with block entries, so a permission change on a
+ * page inside it cannot go through the page-walking code. Remap the blocks
+ * covering the range instead.
+ */
+int arm64_change_image_mapping(unsigned long start, unsigned long size,
+			       pgprot_t prot)
+{
+	if (WARN_ON(!IS_ALIGNED(start, PMD_SIZE) || !IS_ALIGNED(size, PMD_SIZE)))
+		return -EINVAL;
+
+	__create_pgd_mapping(init_mm.pgd, __pa_symbol((void *)start), start,
+			     size, prot, NULL, NO_CONT_MAPPINGS);
+
+	flush_tlb_kernel_range(start, start + size);
+
+	return 0;
+}
+#endif
+
 static void __init __map_memblock(pgd_t *pgd, phys_addr_t start,
 				  phys_addr_t end, pgprot_t prot, int flags)
 {

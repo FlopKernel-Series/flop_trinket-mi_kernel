@@ -17,6 +17,7 @@
 #include <linux/vmalloc.h>
 
 #include <asm/pgtable.h>
+#include <asm/sections.h>
 #include <asm/set_memory.h>
 #include <asm/tlbflush.h>
 
@@ -57,6 +58,34 @@ static int __change_memory_common(unsigned long start, unsigned long size,
 	return ret;
 }
 
+#ifdef CONFIG_ARM64_LKM_IMAGE_PAGEATTR
+/*
+ * A page inside .rodata cannot be changed page by page: the image is mapped
+ * with block entries. DEBUG_ALIGN_RODATA keeps the section block aligned, so
+ * the block holding it can be remapped without touching text.
+ */
+static int change_image_memory_common(unsigned long start, unsigned long size,
+				      pgprot_t set_mask)
+{
+	unsigned long blk = start & ~(PMD_SIZE - 1);
+	pgprot_t prot;
+
+	if (!IS_ENABLED(CONFIG_DEBUG_ALIGN_RODATA) ||
+	    blk < (unsigned long)__start_rodata ||
+	    start + size > (unsigned long)__end_rodata)
+		return -ENOTSUPP;
+
+	if (pgprot_val(set_mask) == PTE_WRITE)
+		prot = PAGE_KERNEL;
+	else if (pgprot_val(set_mask) == PTE_RDONLY)
+		prot = PAGE_KERNEL_RO;
+	else
+		return -ENOTSUPP;
+
+	return arm64_change_image_mapping(blk, PMD_SIZE, prot);
+}
+#endif
+
 static int change_memory_common(unsigned long addr, int numpages,
 				pgprot_t set_mask, pgprot_t clear_mask)
 {
@@ -70,6 +99,15 @@ static int change_memory_common(unsigned long addr, int numpages,
 		end = start + size;
 		WARN_ON_ONCE(1);
 	}
+
+#ifdef CONFIG_ARM64_LKM_IMAGE_PAGEATTR
+	if (numpages > 0) {
+		int ret = change_image_memory_common(start, size, set_mask);
+
+		if (ret != -ENOTSUPP)
+			return ret;
+	}
+#endif
 
 	/*
 	 * Kernel VA mappings are always live, and splitting live section

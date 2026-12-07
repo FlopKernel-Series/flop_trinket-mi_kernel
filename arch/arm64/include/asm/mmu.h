@@ -22,6 +22,13 @@
 
 #ifndef __ASSEMBLY__
 
+#include <asm/pgtable-types.h>
+
+#ifdef CONFIG_ARM64_LKM_IMAGE_PAGEATTR
+int arm64_change_image_mapping(unsigned long start, unsigned long size,
+			       pgprot_t prot);
+#endif
+
 typedef struct {
 	atomic64_t	id;
 	void		*vdso;

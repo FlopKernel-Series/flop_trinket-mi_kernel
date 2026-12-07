@@ -1289,6 +1289,15 @@ config ARM64_MODULE_PLTS
 	select ARM64_MODULE_CMODEL_LARGE
 	select HAVE_MOD_ARCH_SPECIFIC
 
+config ARM64_LKM_IMAGE_PAGEATTR
+	bool "Allow modules to change kernel image page permissions"
+	depends on MODULES
+	help
+	  Out-of-tree modules patch the syscall table by calling set_memory_rw()
+	  on an address inside the kernel image. The image is mapped with block
+	  entries, so walk it block-wise instead of failing or handing the range
+	  to the page-walking code, which assumes page mappings.
+
 config RELOCATABLE
 	bool
 	select ARCH_HAS_RELR
