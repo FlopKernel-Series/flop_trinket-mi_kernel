@@ -21,14 +21,24 @@
 #include <linux/bitops.h>
 #include <linux/elf.h>
 #include <linux/gfp.h>
+#include <linux/init.h>
 #include <linux/kasan.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/moduleloader.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/task_stack.h>
+#include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 #include <asm/alternative.h>
 #include <asm/insn.h>
 #include <asm/sections.h>
+#include <asm/set_memory.h>
+#include <asm/syscall.h>
+#include <asm/unistd.h>
 
 void *module_alloc(unsigned long size)
 {
@@ -434,3 +444,199 @@ int module_finalize(const Elf_Ehdr *hdr,
 
 	return 0;
 }
+
+#ifdef CONFIG_ARM64_LKM_IMAGE_PAGEATTR
+/*
+ * The syscall tables are const, so a module can only hook a syscall by making
+ * the table writable first, which is what CONFIG_ARM64_LKM_IMAGE_PAGEATTR
+ * allows. Modules built against another kernel never put the original handler
+ * back before rmmod, and their entry keeps aiming at memory that is freed
+ * right after. Restore the handler we saw at boot for every entry that still
+ * points into the module being unloaded.
+ */
+#ifdef CONFIG_COMPAT
+extern const void *compat_sys_call_table[];
+#endif
+
+struct arm64_syscall_table {
+	void * const *table;
+	unsigned int nr;
+	unsigned long *orig;
+};
+
+static struct arm64_syscall_table arm64_syscall_tables[] = {
+	{ (void * const *)sys_call_table, NR_syscalls, NULL },
+#ifdef CONFIG_COMPAT
+	{ (void * const *)compat_sys_call_table, __NR_compat_syscalls, NULL },
+#endif
+};
+
+static int __init arm64_syscall_tables_snapshot(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(arm64_syscall_tables); i++) {
+		struct arm64_syscall_table *t = &arm64_syscall_tables[i];
+
+		t->orig = kmemdup(t->table, t->nr * sizeof(void *), GFP_KERNEL);
+		if (!t->orig)
+			return 0;
+	}
+
+	return 0;
+}
+late_initcall(arm64_syscall_tables_snapshot);
+
+static bool arm64_syscall_table_used(const struct arm64_syscall_table *t,
+				     unsigned long start, unsigned long end)
+{
+	unsigned int nr;
+
+	for (nr = 0; nr < t->nr; nr++) {
+		unsigned long fn = (unsigned long)t->table[nr];
+
+		if (fn >= start && fn < end)
+			return true;
+	}
+
+	return false;
+}
+
+void module_unhook_syscalls(struct module *mod)
+{
+	unsigned long start = (unsigned long)mod->core_layout.base;
+	unsigned long end = start + mod->core_layout.size;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(arm64_syscall_tables); i++) {
+		struct arm64_syscall_table *t = &arm64_syscall_tables[i];
+		unsigned long table = (unsigned long)t->table & PAGE_MASK;
+		unsigned long pages;
+		unsigned int nr;
+
+		if (!t->orig || !arm64_syscall_table_used(t, start, end))
+			continue;
+
+		pages = DIV_ROUND_UP(t->nr * sizeof(void *), PAGE_SIZE);
+		if (set_memory_rw(table, pages)) {
+			pr_err("module: %s: cannot restore the syscall table\n",
+			       mod->name);
+			continue;
+		}
+
+		for (nr = 0; nr < t->nr; nr++) {
+			unsigned long fn = (unsigned long)t->table[nr];
+
+			if (fn < start || fn >= end)
+				continue;
+
+			pr_warn("module: %s: syscall %u still points into it, restoring\n",
+				mod->name, nr);
+			((unsigned long *)t->table)[nr] = t->orig[nr];
+		}
+
+		set_memory_ro(table, pages);
+	}
+}
+
+/*
+ * A module that hooks a syscall and forwards it to the original handler runs
+ * inside the callee for as long as the callee takes, without holding a
+ * reference on the module. A binder ioctl can sleep for milliseconds, and
+ * rmmod would free the code under its feet. Hold the core layout back until no
+ * task refers to it any more.
+ */
+#define ARM64_MODULE_HOLD_MSEC	1000
+#define ARM64_MODULE_HOLD_TRIES	30
+
+struct arm64_module_hold {
+	struct delayed_work work;
+	unsigned long base;
+	unsigned long end;
+	int tries;
+};
+
+static bool arm64_module_referenced(unsigned long start, unsigned long end)
+{
+	struct task_struct *p, *t;
+	bool found = false;
+
+	rcu_read_lock();
+	for_each_process_thread(p, t) {
+		unsigned long pc = t->thread.cpu_context.pc;
+		unsigned long *sp, *top;
+
+		/* our own stack holds the range we are looking for */
+		if (t == current)
+			continue;
+
+		if (pc >= start && pc < end) {
+			found = true;
+			break;
+		}
+
+		sp = try_get_task_stack(t);
+		if (!sp)
+			continue;
+
+		top = sp + THREAD_SIZE / sizeof(unsigned long);
+		for (; sp < top; sp++) {
+			unsigned long word = READ_ONCE(*sp);
+
+			if (word >= start && word < end) {
+				found = true;
+				break;
+			}
+		}
+		put_task_stack(t);
+		if (found)
+			break;
+	}
+	rcu_read_unlock();
+
+	return found;
+}
+
+static void arm64_module_hold_work(struct work_struct *work)
+{
+	struct arm64_module_hold *hold =
+		container_of(work, struct arm64_module_hold, work.work);
+
+	if (arm64_module_referenced(hold->base, hold->end)) {
+		if (hold->tries++ < ARM64_MODULE_HOLD_TRIES) {
+			schedule_delayed_work(&hold->work,
+					      msecs_to_jiffies(ARM64_MODULE_HOLD_MSEC));
+			return;
+		}
+		pr_warn("module: freeing code that is still running at 0x%lx\n",
+			hold->base);
+	}
+
+	module_memfree((void *)hold->base);
+	kfree(hold);
+}
+
+void module_free_core(struct module *mod)
+{
+	unsigned long base = (unsigned long)mod->core_layout.base;
+	unsigned long end = base + mod->core_layout.size;
+	struct arm64_module_hold *hold;
+
+	if (!arm64_module_referenced(base, end)) {
+		module_memfree((void *)base);
+		return;
+	}
+
+	hold = kzalloc(sizeof(*hold), GFP_KERNEL);
+	if (!hold) {
+		module_memfree((void *)base);
+		return;
+	}
+
+	INIT_DELAYED_WORK(&hold->work, arm64_module_hold_work);
+	hold->base = base;
+	hold->end = end;
+	pr_info("module: 0x%lx is still running, freeing it later\n", base);
+	schedule_delayed_work(&hold->work, msecs_to_jiffies(ARM64_MODULE_HOLD_MSEC));
+}
+#endif /* CONFIG_ARM64_LKM_IMAGE_PAGEATTR */

@@ -2166,12 +2166,24 @@ void __weak module_arch_freeing_init(struct module *mod)
 {
 }
 
+void __weak module_unhook_syscalls(struct module *mod)
+{
+}
+
+void __weak module_free_core(struct module *mod)
+{
+	module_memfree(mod->core_layout.base);
+}
+
 static void cfi_cleanup(struct module *mod);
 
 /* Free a module, remove from lists, etc. */
 static void free_module(struct module *mod)
 {
 	trace_module_free(mod);
+
+	/* Nothing may still aim at code that is about to be unmapped. */
+	module_unhook_syscalls(mod);
 
 	mod_sysfs_teardown(mod);
 
@@ -2228,7 +2240,7 @@ static void free_module(struct module *mod)
 		mod->name, (long)mod->core_layout.base,
 		(long)(mod->core_layout.base + mod->core_layout.size - 1));
 #endif
-	module_memfree(mod->core_layout.base);
+	module_free_core(mod);
 
 #ifdef CONFIG_MPU
 	update_protections(current->mm);
@@ -3512,6 +3524,55 @@ static int module_check_layout(struct module *mod)
 	return -ENOEXEC;
 }
 
+/*
+ * A module built with a different struct module layout writes its exit pointer
+ * at a different offset, so mod->exit reads NULL and the module looks
+ * permanent. The relocated value already sits where the module asked for it,
+ * so recover it from the relocation table.
+ */
+static void module_recover_exit(struct module *mod, const struct load_info *info)
+{
+	const Elf_Rela *rela;
+	const Elf_Shdr *relsec = NULL, *symsec;
+	const Elf_Sym *symtab;
+	int i, num;
+
+	if (mod->exit)
+		return;
+
+	/* the relocation section only links one way: sh_info -> our section */
+	for (i = 1; i < info->hdr->e_shnum; i++) {
+		if (info->sechdrs[i].sh_type == SHT_RELA &&
+		    info->sechdrs[i].sh_info == info->index.mod) {
+			relsec = info->sechdrs + i;
+			break;
+		}
+	}
+	if (!relsec || relsec->sh_link >= info->hdr->e_shnum)
+		return;
+
+	symsec = info->sechdrs + relsec->sh_link;
+	if (!symsec->sh_size)
+		return;
+	symtab = (void *)info->hdr + symsec->sh_offset;
+	rela = (void *)info->hdr + relsec->sh_offset;
+	num = relsec->sh_size / sizeof(*rela);
+
+	for (i = 0; i < num; i++) {
+		unsigned int symidx = ELF64_R_SYM(rela[i].r_info);
+
+		if (symidx >= symsec->sh_size / sizeof(*symtab))
+			continue;
+		if (strcmp(info->strtab + symtab[symidx].st_name,
+			   "cleanup_module"))
+			continue;
+
+		mod->exit = (void (*)(void))*(void **)((char *)mod +
+						       rela[i].r_offset);
+		return;
+	}
+}
+
 /* Is this module of this name done loading?  No locks held. */
 static bool finished_loading(const char *name)
 {
@@ -3878,6 +3939,8 @@ static int load_module(struct load_info *info, const char __user *uargs,
 		free_modinfo(mod);
 		goto free_unload;
 	}
+
+	module_recover_exit(mod, info);
 
 	flush_module_icache(mod);
 
